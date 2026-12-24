@@ -4,6 +4,7 @@
 #include "../runtime/rt.h"
 #include "../runtime/host.h"
 #include <math.h>
+#include <sys/stat.h>
 
 /* The static CRT's memcpy (memmove semantics) and its second copy (0x57FE90, 0x576BC0): their jump tables sit
  * past the end the disassembler finds and are indexed backwards, so the lifted copies cannot follow them. Both
@@ -193,8 +194,25 @@ void sub_00563D20(void) {
     sub_00563D20_gen();
 }
 
+/* Загрузчик 0x573470 выделяет память по размерам из EXE, округляя до 2048 байт.
+ * В GamesVoice шрифт и некоторые сообщения больше оригиналов. */
+static void update_text_size(uint32_t id) {
+    uint32_t entry = 0x69F698 + (id & 0xFFF) * 12;
+    char path[128];
+    struct stat st;
+    snprintf(path, sizeof path, "data/%s", GSTR(MEM32(entry)));
+    if (stat(path, &st) == 0 && st.st_size > 0 && st.st_size < 0x100000)
+        MEM32(entry + 4) = (uint32_t)st.st_size;
+}
+
 /* Called once after sh4.exe is loaded. */
 void game_init(void) {
+    update_text_size(MEM32(0x5BFA38));  /* fontdata_kr.bin */
+    /* В каждой строке таблицы сообщений семь языков, второй — английский. */
+    for (uint32_t row = 0x5BF8A0; row < 0x5BFA28; row += 7 * 4) {
+        uint32_t id = MEM32(row + 4);
+        if (id) update_text_size(id);
+    }
     ws_init();
     force_mode();
 }

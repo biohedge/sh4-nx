@@ -1,5 +1,6 @@
 /* DSOUND: secondary buffers live in guest memory and are mixed in software into one SDL stream. */
 #include "../runtime/rt.h"
+#include "../game/movie.h"
 #include <SDL2/SDL.h>
 #include <math.h>
 
@@ -58,13 +59,19 @@ static void gains_3d(Buf *b, float *gl, float *gr) {
     *gr = g * sqrtf(0.5f * (1 + side));
 }
 
-/* A movie soundtrack (SH2's Bink player fed it; unused until SH3 plays its FMVs): interleaved stereo at
- * OUT_RATE, queued ahead and mixed over the buffers. A FIFO, so sample k plays k / OUT_RATE after the first
- * one, in step with the video clock. */
+/* Очередь стереозвука ролика с частотой OUT_RATE. */
 #define TRACK_FRAMES (OUT_RATE * 4)
 static float track[TRACK_FRAMES * 2];
 static uint32_t track_rd, track_wr;  /* frames read / written; wr - rd are queued */
 static int track_paused;
+static float track_gain = 1;
+
+void ds_track_volume(int hundredths) {
+    if (!mx) return;
+    SDL_LockMutex(mx);
+    track_gain = db_gain(hundredths);
+    SDL_UnlockMutex(mx);
+}
 
 void ds_track_write(const float *lr, int frames) {
     if (!mx) return;
@@ -76,7 +83,12 @@ void ds_track_write(const float *lr, int frames) {
     SDL_UnlockMutex(mx);
 }
 void ds_track_clear(void) { if (mx) { SDL_LockMutex(mx); track_rd = track_wr; SDL_UnlockMutex(mx); } }
-void ds_track_pause(int on) { track_paused = on; }
+void ds_track_pause(int on) {
+    if (!mx) return;
+    SDL_LockMutex(mx);
+    track_paused = on;
+    SDL_UnlockMutex(mx);
+}
 
 static void mix(void *ud, Uint8 *stream, int len) {
     (void)ud;
@@ -85,8 +97,8 @@ static void mix(void *ud, Uint8 *stream, int len) {
     memset(out, 0, len);
     SDL_LockMutex(mx);
     for (int f = 0; f < frames && !track_paused && track_rd != track_wr; f++, track_rd++) {
-        out[2 * f] = track[2 * (track_rd % TRACK_FRAMES)];
-        out[2 * f + 1] = track[2 * (track_rd % TRACK_FRAMES) + 1];
+        out[2 * f] = track[2 * (track_rd % TRACK_FRAMES)] * track_gain;
+        out[2 * f + 1] = track[2 * (track_rd % TRACK_FRAMES) + 1] * track_gain;
     }
     for (int i = 0; i < MAX_BUFS; i++) {
         Buf *b = bufs[i];

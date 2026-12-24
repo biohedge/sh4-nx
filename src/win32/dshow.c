@@ -1,4 +1,4 @@
-/* DirectShow, as much of it as SH4's movie player touches: a filter graph that plays nothing.
+/* Интерфейсы DirectShow, которые использует SH4.
  *
  * The game (src 0x413880) builds its FMV graph by hand: CoCreateInstance for the filter graph, the MPEG-1
  * splitter, the MPEG audio and video decoders and the DirectSound renderer, AddSourceFilter for the .pac, then
@@ -6,11 +6,10 @@
  * the video decoder into a renderer filter of its own (strmbase's CBaseVideoRenderer, compiled into the exe)
  * that copies frames into a D3D texture. Then IMediaControl::Run, and every frame IMediaEvent::GetEvent until
  * EC_COMPLETE, IMediaPosition::get_CurrentPosition for the fade-out, IMediaControl::Stop and Release all round.
- * None of the HRESULTs of the setup are checked, so the objects must exist; this graph hands out the pins the
- * game looks for, accepts every connection, and reports EC_COMPLETE right after Run: a movie ends at once.
- * Real playback (MPEG-1 video + MPEG audio in movie/*.pac) would hand decoded frames to the game's renderer
- * pin through IMemInputPin::Receive; this is the place for it. */
+ * Граф имитирует соединения, а декодированные кадры выводятся при Present. */
 #include "../runtime/rt.h"
+#include "../game/movie.h"
+#include <SDL2/SDL.h>
 
 #define S_OK 0
 #define S_FALSE 1
@@ -24,8 +23,12 @@
 
 /* ---- the one graph: its state is global, the interface objects are views of it ---- */
 static uint32_t state;         /* OAFilterState: 0 stopped, 1 paused, 2 running */
-static int complete_pending;   /* EC_COMPLETE queued by Run, taken by GetEvent */
+static int complete_pending;
 static double position;        /* seconds */
+static char movie_path[512];
+static Uint64 started;
+static int32_t volume;
+int rt_fmv = 1;
 
 static uint32_t guid_data1(uint32_t iid) { return iid ? MEM32(iid) : 0; }
 
@@ -182,7 +185,14 @@ METHOD(graph_ConnectDirect, 4) {
 METHOD(graph_AddSourceFilter, 4) {  /* (LPCWSTR file, LPCWSTR name, IBaseFilter **out) */
     char file[260] = "";
     for (int i = 0; i < 259 && *(uint16_t *)GPTR(ARG(1) + 2 * i); i++) file[i] = (char)*(uint16_t *)GPTR(ARG(1) + 2 * i);
-    rt_log("movie: %s (skipped: no DirectShow decoders yet)", file);
+    rt_path(file, movie_path, sizeof movie_path);
+    if (!strncasecmp(movie_path, "data/movie/", 11))
+        rt_path(movie_path + 5, movie_path, sizeof movie_path);
+    rt_log("Ролик: %s", movie_path);
+    movie_close();
+    volume = 0;
+    ds_track_volume(volume);
+    state = complete_pending = 0;
     position = 0;
     MEM32(ARG(3)) = new_filter();
     return S_OK;
@@ -200,13 +210,29 @@ static const ComEntry graph_vt[] = {
 
 /* ---- IMediaControl (IDispatch first: 4 methods after IUnknown) ---- */
 METHOD(control_Run, 1) {
+    if (state == 2) return S_OK;
+    ds_track_pause(1);
+    complete_pending = state != 1 && (!rt_fmv || !movie_open(movie_path));
+    started = SDL_GetTicks64() - (Uint64)(position * 1000);
+    ds_track_pause(0);
     state = 2;
-    complete_pending = 1;  /* nothing to play: the movie is over as soon as it starts */
+    if (complete_pending) rt_log("Пропуск ролика: %s", movie_path);
     if (rt_trace) rt_log("  IMediaControl::Run");
     return S_OK;
 }
-METHOD(control_Pause, 1) { state = 1; return S_OK; }
-METHOD(control_Stop, 1) { state = 0; complete_pending = 0; return S_OK; }
+METHOD(control_Pause, 1) {
+    if (state == 2 && movie_pixels()) {
+        ds_track_pause(1);
+        state = 1;
+    }
+    return S_OK;
+}
+METHOD(control_Stop, 1) {
+    movie_close();
+    state = complete_pending = 0;
+    position = 0;
+    return S_OK;
+}
 METHOD(control_GetState, 3) { MEM32(ARG(2)) = state; return S_OK; }
 static const ComEntry control_vt[] = {
     {"IMediaControl::QueryInterface", g_QueryInterface}, {"IMediaControl::AddRef", u_AddRef},
@@ -221,6 +247,13 @@ static const ComEntry control_vt[] = {
 
 /* ---- IMediaEventEx ---- */
 METHOD(event_GetEvent, 5) {  /* (long *code, LONG_PTR *p1, LONG_PTR *p2, long timeout): E_ABORT when none */
+    if (state == 2 && movie_pixels()) {
+        position = (SDL_GetTicks64() - started) / 1000.0;
+        if (!movie_update(position)) {
+            movie_close();
+            complete_pending = 1;
+        }
+    }
     if (!complete_pending) return E_ABORT;
     complete_pending = 0;
     MEM32(ARG(1)) = EC_COMPLETE;
@@ -241,11 +274,19 @@ static const ComEntry event_vt[] = {
 };
 
 /* ---- IBasicAudio: volume in 1/100 dB, -10000 silent ---- */
+METHOD(audio_put_Volume, 2) {
+    int32_t value = ARG(1);
+    if (value > 0 || value < -10000) return E_FAIL;
+    volume = value;
+    ds_track_volume(volume);
+    return S_OK;
+}
+METHOD(audio_get_Volume, 2) { MEM32(ARG(1)) = volume; return S_OK; }
 static const ComEntry audio_vt[] = {
     {"IBasicAudio::QueryInterface", g_QueryInterface}, {"IBasicAudio::AddRef", u_AddRef},
     {"IBasicAudio::Release", u_Release}, {"IBasicAudio::GetTypeInfoCount", notimpl_2},
     {"IBasicAudio::GetTypeInfo", notimpl_4}, {"IBasicAudio::GetIDsOfNames", NULL}, {"IBasicAudio::Invoke", NULL},
-    {"IBasicAudio::put_Volume", ok_2}, {"IBasicAudio::get_Volume", out_zero_2}, {"IBasicAudio::put_Balance", ok_2},
+    {"IBasicAudio::put_Volume", audio_put_Volume}, {"IBasicAudio::get_Volume", audio_get_Volume}, {"IBasicAudio::put_Balance", ok_2},
     {"IBasicAudio::get_Balance", out_zero_2},
 };
 

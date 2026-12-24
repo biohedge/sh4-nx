@@ -460,6 +460,7 @@ void game_init(void);  /* src/game/sh4.c */
 /* sh4.ini in the game folder: resolution=WxH (default 1280x720), cores=1 to keep the guest threads on one
  * core, trace=1 to log every bridged call, log=1 to write sh4.log on the Switch. */
 uint32_t rt_res_w = 1280, rt_res_h = 720;
+extern int rt_fmv;
 static void read_ini(void) {
     FILE *ini = fopen("sh4.ini", "r");
     char line[128];
@@ -468,6 +469,7 @@ static void read_ini(void) {
         if (sscanf(line, " resolution = %ux%u", &a, &b) == 2 && a >= 320 && b >= 240 && a <= 1920 && b <= 1440)
             rt_res_w = a, rt_res_h = b;
         if (sscanf(line, " cores = %u", &a) == 1) cores = a;
+        if (sscanf(line, " fmv = %u", &a) == 1) rt_fmv = a != 0;
         if (sscanf(line, " trace = %u", &a) == 1) rt_trace = a;
 #ifdef __SWITCH__
         if (sscanf(line, " log = %u", &a) == 1) log_on = a;

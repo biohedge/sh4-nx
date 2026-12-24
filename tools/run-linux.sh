@@ -14,12 +14,16 @@ mkdir -p "$ROOT/build/linux-run"
 docker run --rm -v "$ROOT:/src" -v "$GAME:/game:ro" -w /src -e TRACE="${TRACE:-}" -e KEYS="${KEYS:-}" \
     -e SECS="$SECONDS_TO_RUN" -e SHOT="${SHOT:-}" sh4nx-linux sh -c '
   R=/tmp/sh4; O=/src/build/linux-run; mkdir -p $R/save
-  cp -f /game/"SILENT HILL 4.exe" $R/sh4.exe; cp -f /game/input.ini /game/sh4_caps.dat $R/
+  exe="/game/SILENT HILL 4.exe"
+  [ -f "$exe" ] || exe=/game/sh4.exe
+  cp -f "$exe" $R/sh4.exe; cp -f /game/input.ini /game/sh4_caps.dat $R/
+  [ ! -f /game/sh4.ini ] || cp /game/sh4.ini $R/
   for d in data demo sound movie; do ln -sfn /game/$d $R/$d; done
   [ -f $O/sh4-progs.bin ] && cp $O/sh4-progs.bin $R/
   [ -n "$TRACE" ] && export SH4_TRACE=1
   [ -n "$KEYS" ] && export SH4_KEYS="$KEYS" SH4_SHOW=1
   [ -n "$SHOT" ] && mkdir -p $R/shots && export SH4_SHOT=$R/shots SH4_SHOT_EVERY="$SHOT"
+  export SDL_AUDIODRIVER=dummy
   cd $R && timeout -s INT "$SECS" xvfb-run -a -s "-screen 0 1280x720x24" /src/build/linux/sh4 "$R"; echo "exit=$?"
   rm -f $O/sh4-crash.log; cp -f $R/sh4-crash.log $R/sh4-progs.bin $O/ 2>/dev/null; cp -rf $R/save $O/ 2>/dev/null; rm -rf $O/shots; [ -d $R/shots ] && cp -r $R/shots $O/; true
 ' > "$ROOT/build/linux-run.log" 2>&1 || true

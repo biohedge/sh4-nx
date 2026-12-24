@@ -1,5 +1,6 @@
 /* IDirect3D8 and IDirect3DDevice8 on OpenGL. */
 #include "d3d8.h"
+#include "../game/movie.h"
 #include <math.h>
 
 Dev *dev;
@@ -305,10 +306,34 @@ METHOD(dev_Present, 5) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     /* Keep the game's aspect ratio inside the window; rows flip because the window's row 0 is its bottom. */
-    float s = fminf((float)ww / bb->w, (float)wh / bb->h);
-    int dw = bb->w * s, dh = bb->h * s, dx = (ww - dw) / 2, dy = (wh - dh) / 2;
-    glBlitFramebuffer(0, 0, bb->w, bb->h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    res_snapshot_front();
+    static GLuint movie_tex, movie_fb;
+    const uint8_t *pixels = movie_pixels();
+    int w = bb->w, h = bb->h;
+    if (pixels) {
+        w = 640;
+        h = 480;
+        GLint prev;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+        if (!movie_tex) {
+            glGenTextures(1, &movie_tex);
+            glBindTexture(GL_TEXTURE_2D, movie_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glGenFramebuffers(1, &movie_fb);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, movie_fb);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, movie_tex, 0);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, movie_fb);
+        glBindTexture(GL_TEXTURE_2D, movie_tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glBindTexture(GL_TEXTURE_2D, prev);
+    } else if (movie_tex) {
+        glDeleteTextures(1, &movie_tex);
+        glDeleteFramebuffers(1, &movie_fb);
+        movie_tex = movie_fb = 0;
+    }
+    float s = fminf((float)ww / w, (float)wh / h);
+    int dw = w * s, dh = h * s, dx = (ww - dw) / 2, dy = (wh - dh) / 2;
+    glBlitFramebuffer(0, 0, w, h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     static int frame;
     rt_frame++;
     /* debugging: SH4_SHOT=dir writes frames 0-9, then every SH4_SHOT_EVERY-th (30), as PPM */
@@ -316,13 +341,15 @@ METHOD(dev_Present, 5) {
     if (shot && (frame++ < 10 || frame % (every ? atoi(every) : 30) == 1)) {
         char path[512];
         snprintf(path, sizeof path, "%s/frame%05d.ppm", shot, frame - 1);
-        uint8_t *px = malloc(bb->w * bb->h * 3);
+        uint8_t *px = malloc(w * h * 3);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, bb->w, bb->h, GL_RGB, GL_UNSIGNED_BYTE, px);
+        glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
         FILE *f = fopen(path, "wb");
-        if (f) { fprintf(f, "P6 %u %u 255\n", bb->w, bb->h); fwrite(px, 3, bb->w * bb->h, f); fclose(f); }
+        if (f) { fprintf(f, "P6 %d %d 255\n", w, h); fwrite(px, 3, w * h, f); fclose(f); }
         free(px);
     }
+    if (pixels) glBindFramebuffer(GL_READ_FRAMEBUFFER, dev->fbo);
+    res_snapshot_front();
     SDL_GL_SwapWindow(rt_window);
     static Uint64 stat_t0;
     static int stat_frames;
