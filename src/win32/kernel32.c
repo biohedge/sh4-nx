@@ -87,6 +87,7 @@ typedef struct Obj {
 static pthread_mutex_t obj_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t obj_cv = PTHREAD_COND_INITIALIZER;
 static Obj *objs[4096];
+static int workers_stopping;
 
 static uint32_t new_handle(int type) {
     pthread_mutex_lock(&obj_mx);
@@ -366,6 +367,7 @@ void rt_thread_init_main(uint32_t stack_size) {
 }
 
 typedef struct { void (*fn)(void *); void *arg; uint32_t stack_size, handle; } Spawn;
+static void guest_thread(void *p);
 
 static void spawn_main(void *p) {
     Spawn s = *(Spawn *)p;
@@ -374,8 +376,13 @@ static void spawn_main(void *p) {
     self_handle = s.handle;
     setup_guest_thread(s.stack_size, o->tid);
     pthread_mutex_lock(&obj_mx);
-    while (o->suspended) pthread_cond_wait(&obj_cv, &obj_mx);  /* CREATE_SUSPENDED */
-    thread_started(o);
+    while (o->suspended && !workers_stopping) pthread_cond_wait(&obj_cv, &obj_mx);
+    if (workers_stopping) {
+        pthread_mutex_unlock(&obj_mx);
+        if (s.fn == guest_thread) free(s.arg);
+        return;
+    }
+    o->started = 1;
     pthread_mutex_unlock(&obj_mx);
     s.fn(s.arg);
     signal_obj(o, 1);
@@ -389,7 +396,16 @@ static uint32_t spawn(void (*fn)(void *), void *arg, uint32_t stack_size, int su
     o->exit_code = 0x103;  /* STILL_ACTIVE */
     Spawn *s = malloc(sizeof *s);
     *s = (Spawn){fn, arg, stack_size ? stack_size : 1u << 20, h};
-    host_thread_start(spawn_main, s, 8u << 20);  /* host stack: lifted code recurses as deep as the guest */
+    /* Регистрируем поток до того, как он сможет начать исполнять код игры. */
+    pthread_mutex_lock(&obj_mx);
+    if (workers_stopping) {
+        pthread_mutex_unlock(&obj_mx);
+        free(s);
+        if (fn == guest_thread) free(arg);
+        return 0;
+    }
+    o->thread = host_thread_start(spawn_main, s, 8u << 20);
+    pthread_mutex_unlock(&obj_mx);
     return h;
 }
 
@@ -568,11 +584,31 @@ static MmTimer mm_timers[64];
 static pthread_mutex_t mm_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mm_cv = PTHREAD_COND_INITIALIZER;
 static int mm_thread_up;
+static int stopping;
+
+void rt_stop_workers(void) {
+    pthread_mutex_lock(&mm_mx);
+    stopping = 1;
+    if (mm_thread_up) pthread_cond_signal(&mm_cv);
+    pthread_mutex_unlock(&mm_mx);
+    pthread_mutex_lock(&obj_mx);
+    workers_stopping = 1;
+    pthread_cond_broadcast(&obj_cv);
+    for (size_t i = 0; i < 4096; i++) {
+        Obj *o = objs[i];
+        if (o && o->type == H_THREAD && o->thread && o->thread != host_thread_self()) {
+            pthread_mutex_unlock(&obj_mx);
+            host_thread_join(o->thread);
+            pthread_mutex_lock(&obj_mx);
+        }
+    }
+    pthread_mutex_unlock(&obj_mx);
+}
 
 static void mm_timer_thread(void *unused) {
     (void)unused;
     pthread_mutex_lock(&mm_mx);
-    for (;;) {
+    while (!stopping) {
         uint64_t now = now_ns(), next = now + 100000000ull;
         for (uint32_t i = 1; i < 64; i++) {
             MmTimer *t = &mm_timers[i];
@@ -594,6 +630,7 @@ static void mm_timer_thread(void *unused) {
         ts.tv_nsec = abs_ns % 1000000000ull;
         pthread_cond_timedwait(&mm_cv, &mm_mx, &ts);
     }
+    pthread_mutex_unlock(&mm_mx);
 }
 WINAPI(timeSetEvent, "timeSetEvent", 5) {
     pthread_mutex_lock(&mm_mx);
@@ -1078,7 +1115,7 @@ WINAPI(GetCurrentDirectoryA, "GetCurrentDirectoryA", 2) {
     return 6;
 }
 WINAPI(SetCurrentDirectoryA, "SetCurrentDirectoryA", 1) { return 1; }
-WINAPI(ExitProcess, "ExitProcess", 1) { rt_log("ExitProcess(%u)", ARG(0)); exit(ARG(0)); }
+WINAPI(ExitProcess, "ExitProcess", 1) { rt_log("ExitProcess(%u)", ARG(0)); rt_exit(ARG(0)); }
 WINAPI(OutputDebugStringA, "OutputDebugStringA", 1) { rt_log("debug: %s", GSTR(ARG(0))); return 0; }
 WINAPI(IsProcessorFeaturePresent, "IsProcessorFeaturePresent", 1) { return 0; }
 WINAPI(GetStartupInfoA, "GetStartupInfoA", 1) {

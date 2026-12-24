@@ -479,14 +479,28 @@ static void read_ini(void) {
     host_use_single_core(cores >= 3 ? -1 : 0);
 }
 
+static __thread int is_game_thread;
+static int exit_status;
+
+_Noreturn void rt_exit(int code) {
+    if (!is_game_thread) exit(code);
+    exit_status = code;
+    rt_stop_workers();
+    rt_log("Игровые потоки остановлены");
+    rt_close_window();
+    rt_log("SDL остановлена");
+    host_thread_exit();
+}
+
 /* The game runs on a thread of its own: lifted code recurses as deep as the guest and the main
  * thread's stack is not ours to size on every platform. */
 static void game_thread(void *unused) {
     (void)unused;
+    is_game_thread = 1;
     rt_thread_init_main(1u << 20);
     xbe_entry_point();
     rt_log("entry point returned");
-    exit(0);
+    rt_exit(0);
 }
 
 int main(int argc, char **argv) {
@@ -514,6 +528,9 @@ int main(int argc, char **argv) {
     load_exe("sh4.exe");
     game_init();
     if (cover_from >= 0) cover = calloc((g_xbox_code_hi - g_xbox_code_lo) / 8 + 1, 1);
-    host_thread_start(game_thread, NULL, 16u << 20);
-    for (;;) sleep(1000);
+    HostThread *game = host_thread_start(game_thread, NULL, 16u << 20);
+    host_thread_join(game);
+    host_arena_release();
+    rt_log("Возврат из main: %d", exit_status);
+    return exit_status;
 }

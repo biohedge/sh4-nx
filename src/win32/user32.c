@@ -63,6 +63,13 @@ int rt_format(char *out, size_t n, const char *fmt, uint32_t args) {
 #define WM_QUIT 0x12
 
 SDL_Window *rt_window;
+void rt_close_window(void) {
+    SDL_GLContext ctx = SDL_GL_GetCurrentContext();
+    if (ctx) SDL_GL_DeleteContext(ctx);
+    if (rt_window) SDL_DestroyWindow(rt_window);
+    rt_window = NULL;
+    SDL_Quit();
+}
 static uint32_t wndproc;
 static int quit_posted;
 

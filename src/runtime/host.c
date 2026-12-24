@@ -65,6 +65,12 @@ HostThread *host_thread_adopt(void) {
 
 void host_thread_exit(void) { threadExit(); }
 
+void host_thread_join(HostThread *t) {
+    Result rc = threadWaitForExit(&t->thr);
+    if (R_SUCCEEDED(rc)) rc = threadClose(&t->thr);
+    if (R_FAILED(rc)) rt_fatal("Ошибка завершения потока: %x", rc);
+}
+
 /* A resume may land before the pause it answers (SuspendThread counts under a lock, then pauses
  * outside it, and CRI's worker suspends itself while another thread resumes it): it is kept as a
  * wake that the pause then uses up instead of stopping. */
@@ -99,15 +105,22 @@ void host_thread_resume(HostThread *t) {
 #define WINDOW (1ull << 32)
 #define CHUNK_ALIGN 0x200000u
 static uint8_t *window;
+static VirtmemReservation *reservation;
+typedef struct Mapping {
+    void *dst, *shadow, *backing;
+    size_t size;
+    struct Mapping *next;
+} Mapping;
+static Mapping *mappings;
 
 static Handle proc(void) { return envGetOwnProcessHandle(); }
 
 void *host_arena_reserve(void) {
     virtmemLock();
     window = virtmemFindAslr(WINDOW, CHUNK_ALIGN);
-    if (window) virtmemAddReservation(window, WINDOW);
+    if (window) reservation = virtmemAddReservation(window, WINDOW);
     virtmemUnlock();
-    if (!window) rt_fatal("cannot reserve the guest window");
+    if (!reservation) rt_fatal("cannot reserve the guest window");
     return window;
 }
 
@@ -124,6 +137,27 @@ void host_arena_commit(uint32_t va, uint32_t len) {
     if (R_SUCCEEDED(rc)) rc = svcSetProcessMemoryPermission(proc(), (u64)shadow, n, Perm_Rw);
     if (R_SUCCEEDED(rc)) rc = svcMapProcessMemory(window + lo, proc(), (u64)shadow, n);
     if (R_FAILED(rc)) rt_fatal("mapping guest memory %08X+%X failed: %x", lo, (unsigned)n, rc);
+    Mapping *m = malloc(sizeof *m);
+    if (!m) rt_fatal("Не удалось сохранить описание области памяти");
+    *m = (Mapping){window + lo, shadow, backing, n, mappings};
+    mappings = m;
+}
+
+void host_arena_release(void) {
+    /* Перед возвратом в загрузчик восстанавливаем доступ к страницам кучи. */
+    while (mappings) {
+        Mapping *m = mappings;
+        mappings = m->next;
+        Result rc = svcUnmapProcessMemory(m->dst, proc(), (u64)m->shadow, m->size);
+        if (R_SUCCEEDED(rc))
+            rc = svcUnmapProcessCodeMemory(proc(), (u64)m->shadow, (u64)m->backing, m->size);
+        if (R_SUCCEEDED(rc)) free(m->backing);
+        else rt_log("Ошибка освобождения памяти Switch: %x", rc);
+        free(m);
+    }
+    virtmemLock();
+    virtmemRemoveReservation(reservation);
+    virtmemUnlock();
 }
 
 /* libnx calls this for any CPU exception in the process. The log gets pc/lr relative to main(), so
@@ -192,9 +226,16 @@ HostThread *host_thread_start(void (*fn)(void *), void *arg, size_t stack) {
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, stack);
     if (pthread_create(&t->pt, &a, thread_entry, t)) rt_fatal("pthread_create failed");
-    pthread_detach(t->pt);
     return t;
 }
+
+void host_thread_join(HostThread *t) {
+    if (pthread_join(t->pt, NULL)) rt_fatal("Ошибка ожидания потока");
+    close(t->wake[0]);
+    close(t->wake[1]);
+}
+
+void host_arena_release(void) { munmap((void *)g_xbox_mem_offset, 1ull << 32); }
 
 HostThread *host_thread_adopt(void) {
     self = new_thread();
