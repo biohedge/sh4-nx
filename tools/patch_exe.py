@@ -42,6 +42,13 @@ PATCHES = [
 
 def main():
     d = bytearray(open(sys.argv[1], 'rb').read())
+    # Два перехода GOG v7 образуют вызов с возвратом в середину 0x52E0B0.
+    # Явные call/ret сохраняют продолжение в той же функции при трансляции.
+    if d[0x12E20A] == 0xE9:
+        PATCHES.extend([
+            (0x52E20A, bytes.fromhex('e98180080090'), call(0x52E20A, 0x5B6290) + b'\x90', 'GOG v7: вызов'),
+            (0x5B62AD, bytes.fromhex('e95e7ff7ff'), b'\xc3' + b'\xcc' * 4, 'GOG v7: возврат'),
+        ])
     for va, old, new, what in PATCHES:
         o = va - BASE  # file offsets equal RVAs after realign_pe.py
         if d[o:o + len(old)] != old:

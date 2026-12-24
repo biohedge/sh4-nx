@@ -75,6 +75,12 @@ void sub_0041D150(void) {
     sub_0041D150_gen();
     if (ws) MEMF(cam + 0x48) = 0.78125f * hud_scale;
 }
+/* Переход GOG из 0x41D611 в 0x5A9350 переносит флаг CF через границу
+ * функций. В сгенерированном C он теряется, и для 4:3 выбирается 0.5825. */
+void sub_0041D600(void) {
+    rt_fpush(MEM8(0x1091AF0) < 2 ? 0.78125f : 0.5825f);
+    g_esp += 4;
+}
 extern void sub_0041CA50_gen(void);
 void sub_0041CA50(void) {
     if (ws && MEM32(g_esp) == 0x55BDB1u) ARGF(1) = 0.78125f * hud_scale;
@@ -204,6 +210,7 @@ recomp_func_t recomp_lookup_manual(uint32_t va) {
     case 0x00402CD0u: return sub_00402CD0;
     case 0x004148E0u: return sub_004148E0;
     case 0x0041D150u: return sub_0041D150;
+    case 0x0041D600u: return sub_0041D600;
     case 0x0041CA50u: return sub_0041CA50;
     case 0x0041CA70u: return sub_0041CA70;
     case 0x005A9379u: return sub_005A9379;

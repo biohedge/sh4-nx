@@ -30,4 +30,5 @@ else cd "$X"; fi
     --setjmp 0x5B56B8 --longjmp 0x5B563C ${TRACE:+--trace-functions "$TRACE"} \
     --exclude-manual "$ROOT/src/game/sh4.c" \
     --disasm-dir "$B/disasm" --func-id-dir "$B/func_id" --abi-dir "$B/abi" -o "$B/recomp" > "$B/recomp.log" 2>&1
-grep -E "functions \(|unresolved call targets|manual" "$B/recomp.log"
+rg "functions \(|unresolved call targets|manual" "$B/recomp.log"
+"$PY" "$ROOT/tools/check_translation.py"
