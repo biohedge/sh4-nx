@@ -67,7 +67,7 @@ PRELUDE = r"""
 /* The result-setter family publishes its ZF/SF here next to the write,
    so a later jcc reads the result and not a destination something
    has since overwritten. */
-static uint32_t _fa, _fb;
+static uint32_t _fa, _fb, _zr;
 static int32_t _fas, _fbs;
 static uint8_t g_ram[64];
 #define MEM8(a)  (*(volatile uint8_t *)(g_ram + (a)))

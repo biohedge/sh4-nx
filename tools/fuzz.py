@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential fuzzing of the lifter on sh3.exe's own instructions.
+"""Сравнение трансляции инструкций SH4 с выполнением в Unicorn.
 
 One sample of every instruction form (mnemonic + operand shapes) found in the game is lifted with
 xboxrecomp's real pipeline (lift_basic_block) and run as C, and the same bytes run on Unicorn; both
@@ -29,7 +29,7 @@ from tools.recomp.disasm import BasicBlock, Disassembler  # noqa: E402
 from tools.recomp.lifter import Lifter, lift_basic_block  # noqa: E402
 from tools.recomp.translator import FunctionTranslator, FP_STACK_MACROS  # noqa: E402
 
-EXE = os.path.join(ROOT, 'game', 'sh3.exe')
+EXE = os.path.join(ROOT, 'build', 'sh4_ws.exe')
 BASE = 0x400000
 CODE = 0x00100000          # where each snippet runs (Unicorn) / is said to live (lifter)
 SCRATCH = 0x10000000       # 4 KB every memory operand points into
@@ -125,7 +125,8 @@ def collect(filter_m, per_form):
                         lst = pairs.setdefault(key, [])
                         if len(lst) < per_form:
                             lst.append(item)
-            if ins.eflags & FLAG_MASK:
+            # Capstone 5 не всегда сообщает флаги test [mem],reg.
+            if ins.eflags & FLAG_MASK or ins.mnemonic == 'test':
                 setter = ins
             elif ins.mnemonic.startswith(('j', 'call', 'ret')):
                 setter = None
@@ -243,7 +244,6 @@ def make_inputs(ins, rnd, n, run=None):
     for _ in range(n):
         regs = [rnd.choice(special) if rnd.random() < 0.5 else rnd.getrandbits(32) for _ in REGS]
         regs[4] = SCRATCH + 0x800  # esp
-        absmem = []
         ops = [op for x in (run or [ins]) for op in x.operands]
         regs_fixed = set()
         for op in ops:
@@ -264,8 +264,22 @@ def make_inputs(ins, rnd, n, run=None):
                 regs[REGS.index(base)] = (SCRATCH + off - iv - m.disp) & 0xFFFFFFFF
                 if index == base:  # [r + r*s]: solve for r
                     regs[REGS.index(base)] = ((SCRATCH + off - m.disp) // (1 + m.scale)) & 0xFFFFFFFF
-            else:
-                absmem.append(m.disp & 0xFFFFFFFF)
+        if ins.mnemonic in ('bt', 'bts', 'btr', 'btc') and ops[0].type == X.X86_OP_MEM and ops[1].type == X.X86_OP_REG:
+            # Битовый индекс за пределами слова сдвигает адрес в памяти.
+            regs[REGS.index(ins.reg_name(ops[1].reg))] %= ops[0].size * 8
+        # После назначения всех регистров пересчитываем каждый адрес: x87
+        # может использовать один регистр и как базу, и как индекс.
+        absmem = []
+        for op in ops:
+            if op.type != X.X86_OP_MEM:
+                continue
+            m = op.mem
+            base = regs[REGS.index(ins.reg_name(m.base))] if m.base else 0
+            index = regs[REGS.index(ins.reg_name(m.index))] if m.index else 0
+            addr = (base + index * m.scale + m.disp) & 0xFFFFFFFF
+            if not SCRATCH <= addr <= SCRATCH + 0x1000 - op.size and addr not in absmem:
+                absmem.append(addr)
+        assert len(absmem) <= 4
         if run:  # x87: floats a comparison can tell apart, and repeats so some compare equal
             dbl = any(op.type == X.X86_OP_MEM and op.size == 8 for op in ops)
             vals = [rnd.choice(NICE_FLOATS[:4] if rnd.random() < 0.5 else NICE_FLOATS) for _ in range(0x1000 // (8 if dbl else 4))]
@@ -282,14 +296,14 @@ def run_unicorn(code, vec):
     uc = Uc(UC_ARCH_X86, UC_MODE_32)
     uc.mem_map(CODE, 0x1000, UC_PROT_ALL)
     uc.mem_write(CODE, code)
-    uc.mem_map(SCRATCH, 0x3000, UC_PROT_ALL)
+    uc.mem_map(SCRATCH, 0x1000, UC_PROT_ALL)
+    uc.mem_map(FLAGS_AT, 0x1000, UC_PROT_ALL)
     uc.mem_write(SCRATCH, mem)
     for a in absmem:
         page = a & ~0xFFF
-        try:
-            uc.mem_map(page, 0x2000, UC_PROT_ALL)
-        except Exception:
-            pass
+        for p in range(page, a + 8, 0x1000):
+            if not any(start <= p <= end for start, end, _ in uc.mem_regions()):
+                uc.mem_map(p, 0x1000, UC_PROT_ALL)
         uc.mem_write(a, mem[:8])
     for r, v in zip(UREGS, regs):
         uc.reg_write(r, v)
@@ -320,6 +334,8 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { return 0; }
 void recomp_icall_fail_log(uint32_t va) {} void recomp_icall_not_code_log(uint32_t va) {}
 static uint32_t in_regs[8], in_flags; static uint8_t in_mem[0x1000]; static uint32_t in_abs[4]; static int n_abs;
 static void setup(void) {
+    g_fp_top = g_fp_cmp = g_fp_cc = 0;
+    memset(g_fp_stack, 0, sizeof g_fp_stack);
     g_eax = in_regs[0]; g_ecx = in_regs[1]; g_edx = in_regs[2]; g_ebx = in_regs[3]; g_esp = in_regs[4];
     g_esi = in_regs[6]; g_edi = in_regs[7];
     memcpy((void *)XBOX_PTR(0x10000000u), in_mem, 0x1000);
@@ -418,11 +434,13 @@ def main():
         for v, vec in enumerate(vecs):
             got = results.get((t, v))
             if got is None:
+                bad += 1
                 print(f'no C result for {key} @{addr:08X} (the lifted code crashed?)')
                 break
             try:
                 ur, umem, uflags, uabs = run_unicorn(code, vec)
             except Exception as e:  # noqa: BLE001
+                bad += 1
                 print(f'unicorn could not run {key} @{addr:08X}: {e}')
                 break
             lregs = [int(x, 16) for x in got[:8]]
@@ -455,6 +473,8 @@ def main():
     print(f'{len(tests)} samples, {bad} with mismatches')
     if rare:
         print('overflow/parity conditions only (rarely read):', ', '.join(sorted(rare)))
+    if bad or run.returncode or not tests:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
